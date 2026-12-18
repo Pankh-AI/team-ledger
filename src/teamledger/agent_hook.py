@@ -52,7 +52,7 @@ def repo_of(cwd: str) -> str:
     match = _REMOTE.search(_git(cwd, "remote", "get-url", "origin"))
     if match:
         return match.group(1)
-    return os.path.basename(os.path.normpath(cwd)) if cwd else ""
+    return os.path.basename(os.path.abspath(cwd)) if cwd else ""
 
 
 def actor_of(cwd: str, env: dict[str, str] | None = None) -> str:

@@ -70,3 +70,13 @@ def test_unknown_detail_level_is_refused():
 
 def test_actor_comes_from_the_environment_first(tmp_path):
     assert actor_of(str(tmp_path), {"TEAMLEDGER_ACTOR": "github:asha-v"}) == "github:asha-v"
+
+
+def test_repo_of_a_plain_folder_is_its_name_even_when_given_as_dot(tmp_path, monkeypatch):
+    from teamledger.agent_hook import repo_of
+
+    folder = tmp_path / "phone-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    assert repo_of(".") == "phone-app"
+    assert repo_of(str(folder)) == "phone-app"
