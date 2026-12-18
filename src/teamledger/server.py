@@ -78,7 +78,23 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/entries" and self.server.tokens is not None:
             self._entry()
         else:
+            self._discard_body()
             self._reply(404, {"error": "not found"})
+
+    def _discard_body(self) -> None:
+        """Read a small unwanted body, so closing the socket does not reset it.
+
+        Closing with unread data makes the operating system send a reset,
+        and the client can lose the reply. A large body is not worth reading.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if 0 < length <= MAX_ENTRY_BODY:
+            self.rfile.read(length)
+        elif length:
+            self.close_connection = True
 
     def _github(self) -> None:
         body = self._body(MAX_WEBHOOK_BODY)
