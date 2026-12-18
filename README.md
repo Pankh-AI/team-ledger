@@ -13,7 +13,7 @@ teamledger writes all of it into one append-only record, under the name of the p
 ## What it does today
 
 - **Records GitHub work**: commits, pull requests, reviews, issues and deploy outcomes, from a signed webhook.
-- **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today).
+- **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today). Each person sends with their own token, so nobody can add work under someone else's name.
 - **Records anything else** as a one-line note, for work that happens in a cloud console or a meeting.
 - **Keeps the record tamper-evident**: every entry carries a hash of the entry before it, so a changed, removed or reordered entry is found by `teamledger verify`.
 - **Writes a daily report** per person, in words, with no scores and no ranking. Each person can print their own section, which is the same text their manager reads.
@@ -52,7 +52,6 @@ pip install git+https://github.com/Pankh-AI/team-ledger
 
 ```sh
 export TEAMLEDGER_GITHUB_SECRET=<a long random string>
-export TEAMLEDGER_TOKEN=<another long random string>
 teamledger serve --host 0.0.0.0 --port 8787
 ```
 
@@ -60,11 +59,37 @@ Put it behind HTTPS (a reverse proxy or a tunnel) before pointing GitHub at it.
 
 **2. Add a GitHub webhook** on the repository or organisation: payload URL `https://<your-host>/webhooks/github`, content type `application/json`, the same secret, and these events: pushes, pull requests, pull request reviews, issues, deployment statuses.
 
-**3. Connect each developer's agent.** On their machine:
+**3. Say who is who** in a `people.toml` beside the record:
+
+```toml
+[people.asha]
+name = "Asha Verma"
+role = "developer"
+github = "asha-v"
+emails = ["asha@example.com"]
+reports_to = "meera"
+
+[people.meera]
+name = "Meera Shah"
+role = "manager"
+github = "meera-s"
+```
+
+**4. Give each person their own token**, on the receiver's machine:
+
+```sh
+teamledger token create asha     # prints the token once; give it to Asha privately
+teamledger token list            # ids, owners and dates, never the tokens
+teamledger token revoke <id>     # a lost laptop, someone leaving
+```
+
+Everything sent with Asha's token is written as Asha (`person:asha`), whatever the entry says. Only a hash of each token is kept. Revoking a token stops it at once and leaves the entries already sent with it as they are. The receiver picks up new and revoked tokens without a restart.
+
+**5. Connect each developer's agent.** On their machine:
 
 ```sh
 export TEAMLEDGER_URL=https://<your-host>
-export TEAMLEDGER_TOKEN=<the entries token>
+export TEAMLEDGER_TOKEN=<their own token>
 ```
 
 and in Claude Code's `settings.json`:
@@ -87,23 +112,7 @@ and in Claude Code's `settings.json`:
 
 The hook never blocks the agent: if the receiver is down, the event is skipped and the developer carries on.
 
-**4. Say who is who** in a `people.toml` beside the record:
-
-```toml
-[people.asha]
-name = "Asha Verma"
-role = "developer"
-github = "asha-v"
-emails = ["asha@example.com"]
-reports_to = "meera"
-
-[people.meera]
-name = "Meera Shah"
-role = "manager"
-github = "meera-s"
-```
-
-**5. Read the day:**
+**6. Read the day:**
 
 ```sh
 teamledger report --people people.toml --tz +05:30                 # the whole team
@@ -112,7 +121,7 @@ teamledger note "Rotated the production database password"         # work outsid
 teamledger verify                                                  # has the record been altered?
 ```
 
-To try it alone on one laptop, skip steps 1 to 3: leave `TEAMLEDGER_URL` unset and `hook` and `note` write straight to `teamledger.db` in the current folder.
+To try it alone on one laptop, skip the receiver, the webhook and the tokens: leave `TEAMLEDGER_URL` unset, add the hook settings from step 5, and `hook` and `note` write straight to `teamledger.db` in the current folder, under `TEAMLEDGER_ACTOR` or your git email.
 
 ## What is stored, and what is not
 
@@ -126,6 +135,7 @@ People are being recorded here, so this is spelled out.
 | Outside tools | the tool's name | | its inputs and outputs |
 | Reads and searches | | | not recorded at all |
 | GitHub | titles, commit subject lines, branch, links | | code and diffs |
+| Entries sent to the receiver | the id of the token that sent them | | the token itself (only its hash is kept, in a table outside the hash chain) |
 
 The record keeps raw identities (a GitHub login, an email). Which person an identity belongs to is decided when a report is read, so correcting `people.toml` never rewrites history.
 
@@ -133,7 +143,8 @@ If you run this on a team, tell the team first: what is recorded, who reads the 
 
 ## Limits you should know about
 
-- **One shared entries token.** Anyone holding it can post an entry under any identity. Per-person credentials are not built yet. Until they are, treat agent entries as self-reported and GitHub entries as the verified ones.
+- **Agent entries and notes are self-reported.** A person's token proves who sent an entry, not that the work in it happened. GitHub entries are the checked ones: they come only from the signed webhook, and the receiver refuses entries that claim to be from GitHub.
+- **A token is as safe as the laptop it is on.** Someone who copies Asha's token can send entries as Asha until it is revoked. Each entry sent to the receiver keeps the id of the token that sent it (in its `detail`), so what came in with a revoked token can be found. There is no command for that search yet.
 - **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. Detecting that needs the head hash to be kept somewhere they cannot reach; publishing the head is not built yet.
 - **Missed webhooks stay missed.** GitHub does not retry a failed delivery, and the catch-up poll is not built yet.
 - **SQLite, one machine.** Fine for a trial team. A Postgres backend is planned.
@@ -141,7 +152,7 @@ If you run this on a team, tell the team first: what is recorded, who reads the 
 
 ## Where this is going
 
-1. Per-person credentials, a catch-up poll for GitHub, and a published chain head.
+1. A catch-up poll for GitHub, and a published chain head. (Per-person tokens are done.)
 2. The handoff in one place: a requirement, the code for it and its deploy tied together, across business analyst, developer and DevOps.
 3. Reports that roll up a reporting line.
 4. A chat surface, so the thread where a team already talks is also where its agents are directed and its approvals are given. It will integrate with Slack first.

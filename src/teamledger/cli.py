@@ -1,11 +1,12 @@
-"""Command line: ``teamledger serve | hook | note | report | verify``.
+"""Command line: ``teamledger serve | token | hook | note | report | verify``.
 
 Secrets are read from the environment, never from arguments:
 
 ``TEAMLEDGER_GITHUB_SECRET``  the GitHub webhook secret (``serve``).
-``TEAMLEDGER_TOKEN``          the token for ``POST /entries`` (``serve``, ``hook``, ``note``).
+``TEAMLEDGER_TOKEN``          the person's own token, made by ``token create`` (``hook``, ``note``).
 ``TEAMLEDGER_URL``            where ``hook`` and ``note`` send entries; unset writes to ``--db``.
-``TEAMLEDGER_ACTOR``          whose work it is, for ``hook`` and ``note``; default is the git email.
+``TEAMLEDGER_ACTOR``          whose work it is when writing to ``--db``; default is the git email.
+                              When sending to a receiver, the token decides whose work it is.
 ``TEAMLEDGER_DETAIL``         ``minimal`` (default) or ``full``, for ``hook``.
 ``TEAMLEDGER_DB``             the record file; default ``teamledger.db``.
 """
@@ -25,23 +26,39 @@ from .people import People
 from .record import MANUAL, Ledger, NewEntry
 from .report import daily_report, parse_tz
 from .server import make_server
+from .tokens import Tokens
+
+# The actor of an entry bound for a receiver. It is never sent: the receiver
+# writes the entry under the person whose token sent it.
+_BY_TOKEN = "(the token's person)"
+
+
+def _remote() -> str:
+    return os.environ.get("TEAMLEDGER_URL", "").rstrip("/")
+
+
+def _actor(cwd: str) -> str:
+    """Whose work a new entry is: decided by the receiver, or locally."""
+    return _BY_TOKEN if _remote() else agent_hook.actor_of(cwd)
 
 
 def _deliver(new: NewEntry, db: str) -> None:
     """Send an entry to the team's receiver, or write it to the local record."""
-    url = os.environ.get("TEAMLEDGER_URL", "").rstrip("/")
+    url = _remote()
     if not url:
         Ledger(db).append(new)
         return
     if not url.startswith(("https://", "http://")):
         raise ValueError("TEAMLEDGER_URL must start with https:// or http://")
+    token = os.environ.get("TEAMLEDGER_TOKEN", "")
+    if not token:
+        raise ValueError("set TEAMLEDGER_TOKEN to your own token (teamledger token create)")
+    payload = new.to_json()
+    del payload["actor"]
     request = urllib.request.Request(
         url + "/entries",
-        data=json.dumps(new.to_json()).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + os.environ.get("TEAMLEDGER_TOKEN", ""),
-        },
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=5):
@@ -50,18 +67,17 @@ def _deliver(new: NewEntry, db: str) -> None:
 
 def _serve(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    try:
-        server = make_server(
-            Ledger(args.db),
-            github_secret=os.environ.get("TEAMLEDGER_GITHUB_SECRET", ""),
-            token=os.environ.get("TEAMLEDGER_TOKEN", ""),
-            host=args.host,
-            port=args.port,
-        )
-    except ValueError:
-        print("Set TEAMLEDGER_GITHUB_SECRET or TEAMLEDGER_TOKEN (or both) first.",
-              file=sys.stderr)
+    github_secret = os.environ.get("TEAMLEDGER_GITHUB_SECRET", "")
+    tokens = Tokens(args.db)
+    if not github_secret and not tokens.any_active():
+        print("Set TEAMLEDGER_GITHUB_SECRET, or give someone a token with "
+              "`teamledger token create`, first.", file=sys.stderr)
         return 2
+    if os.environ.get("TEAMLEDGER_TOKEN"):
+        print("Note: serve no longer reads TEAMLEDGER_TOKEN. Each person sends entries "
+              "with their own token; see `teamledger token --help`.", file=sys.stderr)
+    server = make_server(Ledger(args.db), github_secret=github_secret, tokens=tokens,
+                         host=args.host, port=args.port)
     print(f"teamledger listening on http://{args.host}:{args.port}, record in {args.db}")
     try:
         server.serve_forever()
@@ -80,7 +96,7 @@ def _hook(args: argparse.Namespace) -> int:
         cwd = event.get("cwd") or os.getcwd()
         new = agent_hook.entry_from_hook(
             event,
-            actor=agent_hook.actor_of(cwd),
+            actor=_actor(cwd),
             subject=agent_hook.repo_of(cwd),
             level=os.environ.get("TEAMLEDGER_DETAIL", agent_hook.MINIMAL),
         )
@@ -93,7 +109,7 @@ def _hook(args: argparse.Namespace) -> int:
 
 def _note(args: argparse.Namespace) -> int:
     cwd = os.getcwd()
-    actor = agent_hook.actor_of(cwd)
+    actor = _actor(cwd)
     if not actor:
         print("Set TEAMLEDGER_ACTOR, or a git user.email, so the note has an owner.",
               file=sys.stderr)
@@ -109,6 +125,46 @@ def _note(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as error:
         print(f"The note was not recorded: {error}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _token_create(args: argparse.Namespace) -> int:
+    try:
+        people = People.load(args.people)
+    except FileNotFoundError:
+        print(f"No people file at {args.people}. A token is for someone in it; "
+              "pass --people.", file=sys.stderr)
+        return 2
+    person = people.get(args.person)
+    if person is None:
+        print(f"No person {args.person!r} in {args.people}.", file=sys.stderr)
+        return 2
+    token, plain = Tokens(args.db).create(person.id)
+    print(f"Token {token.id} for {person.name}. Entries sent with it are written as "
+          f"{token.actor}.\nIt is shown only now: give it to {person.name} privately, "
+          "to set as TEAMLEDGER_TOKEN.", file=sys.stderr)
+    print(plain)
+    return 0
+
+
+def _token_list(args: argparse.Namespace) -> int:
+    tokens = Tokens(args.db).all()
+    if not tokens:
+        print("No tokens yet. Make one with `teamledger token create <person>`.")
+        return 0
+    for token in tokens:
+        state = "active" if token.active else f"revoked {token.revoked_at}"
+        print(f"{token.id}  {token.person:<16}  made {token.created_at}  {state}")
+    return 0
+
+
+def _token_revoke(args: argparse.Namespace) -> int:
+    token = Tokens(args.db).revoke(args.id)
+    if token is None:
+        print(f"No token {args.id!r}.", file=sys.stderr)
+        return 1
+    print(f"Token {token.id} ({token.person}) revoked at {token.revoked_at}. "
+          "Entries already sent with it stay in the record.")
     return 0
 
 
@@ -149,6 +205,19 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8787)
     serve.set_defaults(run=_serve)
+
+    token = commands.add_parser("token", help="give people their own token for sending entries")
+    token_commands = token.add_subparsers(dest="token_command", required=True)
+    create = token_commands.add_parser("create", help="make a token for one person; shown once")
+    create.add_argument("person", help="the person's id in the people file")
+    create.add_argument("--people", default="people.toml",
+                        help="the people file (default: people.toml)")
+    create.set_defaults(run=_token_create)
+    listing = token_commands.add_parser("list", help="list tokens (never the tokens themselves)")
+    listing.set_defaults(run=_token_list)
+    revoke = token_commands.add_parser("revoke", help="stop a token from working")
+    revoke.add_argument("id", help="the token's id, as shown by `token list`")
+    revoke.set_defaults(run=_token_revoke)
 
     hook = commands.add_parser("hook", help="record one agent hook event from standard input")
     hook.set_defaults(run=_hook)

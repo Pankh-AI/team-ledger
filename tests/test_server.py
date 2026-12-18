@@ -8,9 +8,9 @@ import urllib.request
 import pytest
 
 from teamledger.server import make_server
+from teamledger.tokens import Tokens
 
 SECRET = "webhook-secret"
-TOKEN = "entries-token"
 
 PUSH = {
     "ref": "refs/heads/main", "repository": {"full_name": "acme/api"},
@@ -19,13 +19,30 @@ PUSH = {
                  "distinct": True, "author": {"username": "asha-v"}}],
 }
 
+PROMPT = {"at": "2026-12-18T06:00:00Z", "via": "agent", "source": "claude-code",
+          "kind": "prompt", "subject": "acme/api", "summary": ""}
+
 
 @pytest.fixture
-def url(ledger):
-    server = make_server(ledger, github_secret=SECRET, token=TOKEN, port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
+def tokens(ledger):
+    return Tokens(ledger.path)
+
+
+@pytest.fixture
+def asha(tokens):
+    token, plain = tokens.create("asha")
+    return token, plain
+
+
+def _start(server):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+@pytest.fixture
+def url(ledger, tokens):
+    server = make_server(ledger, github_secret=SECRET, tokens=tokens, port=0)
+    yield _start(server)
     server.shutdown()
     server.server_close()
 
@@ -46,6 +63,11 @@ def _github(url, payload, secret=SECRET, event="push"):
                  {"X-Hub-Signature-256": signature, "X-GitHub-Event": event})
 
 
+def _entry(url, entry, token):
+    headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+    return _post(url + "/entries", json.dumps(entry).encode(), headers)
+
+
 def test_signed_webhook_is_recorded_once(url, ledger):
     assert _github(url, PUSH) == (200, {"recorded": 1})
     assert _github(url, PUSH) == (200, {"recorded": 0})  # a redelivery adds nothing
@@ -64,32 +86,92 @@ def test_malformed_event_is_refused_without_a_crash(url, ledger):
     assert _github(url, PUSH)[0] == 200  # the receiver is still up
 
 
-def test_entry_needs_the_token(url, ledger):
-    entry = {"at": "2026-12-18T06:00:00Z", "actor": "email:asha@example.com", "via": "agent",
-             "source": "claude-code", "kind": "prompt", "subject": "acme/api", "summary": ""}
-    body = json.dumps(entry).encode()
-    assert _post(url + "/entries", body, {"Authorization": "Bearer wrong"})[0] == 401
-    assert _post(url + "/entries", body, {})[0] == 401
-    assert _post(url + "/entries", body, {"Authorization": f"Bearer {TOKEN}"}) == (200, {"recorded": 1})
-    assert len(list(ledger.entries())) == 1
+def test_the_token_decides_whose_entry_it_is(url, ledger, asha):
+    token, plain = asha
+    assert _entry(url, PROMPT, plain) == (200, {"recorded": 1, "actor": "person:asha"})
+    (entry,) = ledger.entries()
+    assert entry.actor == "person:asha"
+    assert entry.detail["token"] == token.id
 
 
-def test_bad_entry_is_refused(url):
-    body = json.dumps({"actor": "x"}).encode()
-    assert _post(url + "/entries", body, {"Authorization": f"Bearer {TOKEN}"})[0] == 400
+def test_body_may_repeat_its_own_person(url, ledger, asha):
+    _, plain = asha
+    assert _entry(url, {**PROMPT, "actor": "person:asha"}, plain)[0] == 200
 
 
-def test_endpoint_without_a_secret_does_not_exist(ledger):
-    server = make_server(ledger, token=TOKEN, port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def test_wrong_or_missing_token_is_refused(url, ledger, asha):
+    _, plain = asha
+    assert _entry(url, PROMPT, "wrong")[0] == 401
+    assert _entry(url, PROMPT, plain[:-1] + ("A" if plain[-1] != "A" else "B"))[0] == 401
+    assert _entry(url, PROMPT, None)[0] == 401
+    assert _post(url + "/entries", json.dumps(PROMPT).encode(),
+                 {"Authorization": plain})[0] == 401  # no "Bearer"
+    assert list(ledger.entries()) == []
+
+
+def test_revoked_token_is_refused_and_its_entries_stay(url, ledger, tokens, asha):
+    token, plain = asha
+    assert _entry(url, PROMPT, plain)[0] == 200
+    before = list(ledger.entries())
+    tokens.revoke(token.id)
+    assert _entry(url, {**PROMPT, "at": "2026-12-18T07:00:00Z"}, plain)[0] == 401
+    assert list(ledger.entries()) == before
+    assert ledger.verify().ok
+
+
+def test_body_claiming_another_person_is_refused(url, ledger, tokens, asha):
+    _, plain = asha
+    tokens.create("ravi")
+    for claimed in ("person:ravi", "github:ravi-j", "email:ravi@example.com",
+                    "github:asha-v"):  # even her own login: the receiver cannot check it
+        status, body = _entry(url, {**PROMPT, "actor": claimed}, plain)
+        assert status == 403, claimed
+        assert "person:asha" in body["error"]
+    assert list(ledger.entries()) == []
+
+
+def test_entries_cannot_pose_as_github(url, ledger, asha):
+    _, plain = asha
+    fake_commit = {**PROMPT, "source": "github", "kind": "commit", "summary": "Add login"}
+    assert _entry(url, fake_commit, plain)[0] == 403
+    squat = {**PROMPT, "dedupe_key": "gh:commit:acme/api:a1"}  # would block the real one
+    assert _entry(url, squat, plain)[0] == 403
+    assert list(ledger.entries()) == []
+    assert _github(url, PUSH) == (200, {"recorded": 1})
+
+
+def test_client_cannot_set_the_token_id(url, ledger, asha):
+    token, plain = asha
+    _entry(url, {**PROMPT, "detail": {"token": "someone-else"}}, plain)
+    (entry,) = ledger.entries()
+    assert entry.detail["token"] == token.id
+
+
+def test_bad_entry_is_refused(url, asha):
+    _, plain = asha
+    for body in ({"kind": "x"}, {**PROMPT, "detail": "text"}, ["a list"]):
+        assert _entry(url, body, plain)[0] == 400
+
+
+def test_endpoint_without_a_secret_does_not_exist(ledger, tokens):
+    server = make_server(ledger, tokens=tokens, port=0)
     try:
-        status, _ = _github(f"http://127.0.0.1:{server.server_address[1]}", PUSH)
-        assert status == 404
+        assert _github(_start(server), PUSH)[0] == 404
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_server_needs_at_least_one_secret(ledger):
+def test_entries_endpoint_without_tokens_does_not_exist(ledger, asha):
+    _, plain = asha
+    server = make_server(ledger, github_secret=SECRET, port=0)
+    try:
+        assert _entry(_start(server), PROMPT, plain)[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_needs_at_least_one_way_in(ledger):
     with pytest.raises(ValueError):
         make_server(ledger)

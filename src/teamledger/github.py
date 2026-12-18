@@ -16,6 +16,7 @@ from typing import Any
 from .record import AGENT, MANUAL, NewEntry
 
 SOURCE = "github"
+KEY_PREFIX = "gh:"  # every dedupe key written from GitHub starts with this
 
 # A commit whose message credits an AI coding agent as co-author.
 _AGENT_TRAILER = re.compile(

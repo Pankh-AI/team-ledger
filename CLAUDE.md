@@ -13,6 +13,7 @@ One append-only, hash-chained record of what each person on a team did, by hand 
 - `src/teamledger/github.py`: webhook signature check and event to entry mapping.
 - `src/teamledger/agent_hook.py`: Claude Code hook event to entry, with the `minimal` and `full` detail levels.
 - `src/teamledger/people.py`: `people.toml`, raw identity to person.
+- `src/teamledger/tokens.py`: per-person tokens for `POST /entries`, stored hashed; the token decides the actor.
 - `src/teamledger/report.py`: the daily report.
 - `src/teamledger/server.py`: the HTTP receiver. `cli.py`: the commands.
 
