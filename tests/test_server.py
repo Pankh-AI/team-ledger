@@ -4,6 +4,7 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -19,7 +20,12 @@ PUSH = {
                  "distinct": True, "author": {"username": "asha-v"}}],
 }
 
-PROMPT = {"at": "2026-12-18T06:00:00Z", "via": "agent", "source": "claude-code",
+
+def _ago(**delta):
+    return (datetime.now(timezone.utc) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+PROMPT = {"at": _ago(seconds=1), "via": "agent", "source": "claude-code",
           "kind": "prompt", "subject": "acme/api", "summary": ""}
 
 
@@ -114,7 +120,7 @@ def test_revoked_token_is_refused_and_its_entries_stay(url, ledger, tokens, asha
     assert _entry(url, PROMPT, plain)[0] == 200
     before = list(ledger.entries())
     tokens.revoke(token.id)
-    assert _entry(url, {**PROMPT, "at": "2026-12-18T07:00:00Z"}, plain)[0] == 401
+    assert _entry(url, {**PROMPT, "summary": "again"}, plain)[0] == 401
     assert list(ledger.entries()) == before
     assert ledger.verify().ok
 
@@ -149,8 +155,45 @@ def test_client_cannot_set_the_token_id(url, ledger, asha):
 
 def test_bad_entry_is_refused(url, asha):
     _, plain = asha
-    for body in ({"kind": "x"}, {**PROMPT, "detail": "text"}, ["a list"]):
+    for body in ({"kind": "note"}, {**PROMPT, "detail": "text"}, ["a list"]):
         assert _entry(url, body, plain)[0] == 400
+
+
+@pytest.mark.parametrize("field, value", [
+    ("summary", 123), ("subject", True), ("source", ["a"]), ("dedupe_key", 7),
+    ("summary", None), ("at", 1734500000), ("summary", "\ud800"),
+])
+def test_odd_values_are_refused_and_the_chain_stays_whole(url, ledger, asha, field, value):
+    """A value SQLite would store differently from how it was hashed would break the chain."""
+    _, plain = asha
+    assert _entry(url, {**PROMPT, "summary": "first"}, plain)[0] == 200
+    assert _entry(url, {**PROMPT, field: value}, plain)[0] == 400
+    assert _entry(url, {**PROMPT, "summary": "still up"}, plain)[0] == 200
+    check = ledger.verify()
+    assert check.ok and check.count == 2
+
+
+@pytest.mark.parametrize("kind", ["commit", "pr_merged", "deploy_succeeded", "review_approved"])
+def test_a_token_cannot_send_github_kinds(url, ledger, asha, kind):
+    _, plain = asha
+    status, body = _entry(url, {**PROMPT, "source": "note", "kind": kind}, plain)
+    assert status == 403 and "note" in body["error"]
+    assert list(ledger.entries()) == []
+
+
+def test_github_source_is_refused_whatever_its_case(url, ledger, asha):
+    _, plain = asha
+    assert _entry(url, {**PROMPT, "source": "GitHub"}, plain)[0] == 403
+    assert _entry(url, {**PROMPT, "dedupe_key": "GH:commit:x"}, plain)[0] == 403
+
+
+@pytest.mark.parametrize("at", [_ago(days=2), _ago(hours=2), _ago(minutes=-30),
+                                "2020-01-01T00:00:00Z"])
+def test_entries_cannot_be_backdated_or_future_dated(url, ledger, asha, at):
+    _, plain = asha
+    assert _entry(url, {**PROMPT, "at": at}, plain)[0] == 403
+    assert list(ledger.entries()) == []
+    assert _entry(url, {**PROMPT, "at": _ago(minutes=30)}, plain)[0] == 200
 
 
 def test_endpoint_without_a_secret_does_not_exist(ledger, tokens):

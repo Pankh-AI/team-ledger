@@ -7,8 +7,13 @@
 
 An entry sent to ``/entries`` is written under the token's person. The body
 may leave ``actor`` out or repeat that person; any other actor is refused.
-GitHub entries come only through the signed webhook, so ``/entries`` refuses
-anything that claims to be from GitHub or uses a GitHub dedupe key.
+
+What a token can send is limited to what is honestly self-reported: the
+person's agent activity and their notes (``SELF_REPORTED``). GitHub work comes
+only through the signed webhook, so anything that claims to be from GitHub or
+uses a GitHub dedupe key is refused. An entry's time must be close to when it
+arrives (``EARLIEST`` and ``LATEST``), so a day's report cannot change after
+it was sent.
 
 An endpoint that is not configured answers 404.
 """
@@ -17,16 +22,24 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import github
-from .record import Ledger, NewEntry
+from .record import Ledger, NewEntry, utc_iso
 from .tokens import Tokens
 
 log = logging.getLogger("teamledger")
 
 MAX_WEBHOOK_BODY = 25 * 1024 * 1024  # GitHub's own payload cap
 MAX_ENTRY_BODY = 64 * 1024
+SOCKET_TIMEOUT = 30  # seconds a connection may sit idle
+
+# The kinds a person's token may send. Everything else (commits, pull
+# requests, reviews, issues, deploys) comes from GitHub itself.
+SELF_REPORTED = frozenset({"prompt", "agent_edit", "agent_command", "agent_tool", "note"})
+EARLIEST = timedelta(hours=1)  # how long before arrival an entry's time may be
+LATEST = timedelta(minutes=5)  # how far after arrival (clock drift)
 
 
 class _Server(ThreadingHTTPServer):
@@ -43,6 +56,7 @@ class _Server(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server: _Server
     server_version = "teamledger"
+    timeout = SOCKET_TIMEOUT
 
     def log_message(self, format: str, *args) -> None:
         log.info("%s %s", self.address_string(), format % args)
@@ -134,16 +148,25 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(403, {"error": f"this token writes as {token.actor}, "
                                        f"not as {claimed}"})
             return
-        if data.get("source") == github.SOURCE or str(data.get("dedupe_key") or "").startswith(
-            github.KEY_PREFIX
-        ):
+        if str(data.get("source") or "").lower() == github.SOURCE or str(
+            data.get("dedupe_key") or ""
+        ).lower().startswith(github.KEY_PREFIX):
             self._reply(403, {"error": "GitHub entries come only from the signed webhook"})
+            return
+        if data.get("kind") not in SELF_REPORTED:
+            self._reply(403, {"error": "a token can send only "
+                                       + ", ".join(sorted(SELF_REPORTED)) + " entries"})
             return
         detail["token"] = token.id
         try:
             new = NewEntry.from_json({**data, "actor": token.actor, "detail": detail})
         except (ValueError, KeyError, TypeError, AttributeError):
             self._reply(400, {"error": "could not read the entry"})
+            return
+        now = datetime.now(timezone.utc)
+        if not utc_iso(now - EARLIEST) <= new.at <= utc_iso(now + LATEST):
+            self._reply(403, {"error": "the entry's time is too far from now; "
+                                       "entries are sent as the work happens"})
             return
         recorded = self.server.ledger.append(new) is not None
         self._reply(200, {"recorded": int(recorded), "actor": token.actor})

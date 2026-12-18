@@ -110,3 +110,12 @@ def test_new_entry_round_trips_through_json(make):
 
 def test_utc_iso_accepts_z_suffix():
     assert utc_iso("2026-12-18T06:00:00Z") == "2026-12-18T06:00:00Z"
+
+
+@pytest.mark.parametrize("field, value", [
+    ("summary", 123), ("subject", None), ("kind", 1.5), ("dedupe_key", 7), ("detail", [1]),
+    ("summary", "\ud800"),
+])
+def test_new_entry_takes_only_text(make, field, value):
+    with pytest.raises((TypeError, ValueError)):
+        make(**{field: value})

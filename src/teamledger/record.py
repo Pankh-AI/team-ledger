@@ -82,11 +82,25 @@ class NewEntry:
     dedupe_key: str | None = None
 
     def __post_init__(self) -> None:
+        # The hash is taken over these values as Python sees them, and SQLite
+        # stores them as TEXT. Anything that is not already text would be
+        # stored differently from how it was hashed, and the chain would read
+        # as broken from that entry on. So only the exact types pass.
+        for name in ("at", "actor", "via", "source", "kind", "subject", "summary"):
+            if not isinstance(getattr(self, name), str):
+                raise TypeError(f"{name} must be text")
+        if self.dedupe_key is not None and not isinstance(self.dedupe_key, str):
+            raise TypeError("dedupe_key must be text or absent")
+        if not isinstance(self.detail, dict):
+            raise TypeError("detail must be an object")
         if self.via not in VIA:
             raise ValueError(f"via must be one of {VIA}, got {self.via!r}")
         if not self.actor:
             raise ValueError("actor is required")
         object.__setattr__(self, "at", utc_iso(self.at))
+        # Text that cannot be written as UTF-8 (a lone surrogate) fails here,
+        # not halfway through writing the entry.
+        json.dumps(self.to_json(), ensure_ascii=False, sort_keys=True).encode("utf-8")
 
     def to_json(self) -> dict[str, Any]:
         return {
