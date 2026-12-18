@@ -73,7 +73,7 @@ _BRANCHES = {
 @pytest.fixture
 def api():
     return FakeGitHub({
-        f"/repos/{REPO}": {"default_branch": "main"},
+        f"/repos/{REPO}": {"full_name": REPO, "default_branch": "main"},
         f"/repos/{REPO}/branches": [{"name": "feature/phone"}, {"name": "main"}],
         f"/repos/{REPO}/commits": _commits_on,
         f"/repos/{REPO}/pulls": [PR, OLD_PR],
@@ -134,7 +134,7 @@ def test_poll_after_the_webhook_adds_nothing(api, ledger):
 
 def test_nothing_before_the_window_is_read(api):
     later = "2026-12-18T12:00:00Z"
-    assert entries_since(api, REPO, later) == []
+    assert list(entries_since(api, REPO, later)) == []
 
 
 # The real client, against a stand-in server: paging and the token header.
@@ -177,4 +177,61 @@ def test_client_follows_pages_and_sends_the_token(stand_in):
 def test_poll_command_reports_an_unreachable_api(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TEAMLEDGER_GITHUB_API", "http://127.0.0.1:9")
     assert main(["--db", str(tmp_path / "r.db"), "poll", "--repo", REPO]) == 1
-    assert "could not read it from GitHub" in capsys.readouterr().err
+    assert "could not read it all from GitHub" in capsys.readouterr().err
+
+
+def test_a_repo_named_in_another_case_writes_the_webhooks_keys(api, ledger):
+    """GitHub answers for Acme/API too; keys must use the repository's real name."""
+    api.routes["/repos/Acme/API"] = api.routes[f"/repos/{REPO}"]
+    first = {e.dedupe_key for e in entries_since(api, REPO, SINCE)}
+    assert {e.dedupe_key for e in entries_since(api, "Acme/API", SINCE)} == first
+    ledger.append_all(entries_since(api, REPO, SINCE))
+    assert ledger.append_all(entries_since(api, "Acme/API", SINCE)) == 0
+
+
+def test_a_late_error_keeps_what_was_found(api, tmp_path, monkeypatch, capsys):
+    def broken(params):
+        raise OSError("deployments unreachable")
+
+    api.routes[f"/repos/{REPO}/deployments"] = broken
+    monkeypatch.setattr("teamledger.cli.poll.GitHubAPI", lambda *a, **k: api)
+    db = str(tmp_path / "r.db")
+    assert main(["--db", db, "poll", "--repo", REPO, "--hours", "48"]) == 1
+    out, err = capsys.readouterr()
+    assert "deployments unreachable" in err and "kept" in err
+    from teamledger.record import Ledger
+    assert len(list(Ledger(db).entries())) > 0  # commits, PRs and issues were written
+
+
+class _RateLimited(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        body = b'{"message": "API rate limit exceeded"}'
+        self.send_response(403)
+        self.send_header("X-RateLimit-Remaining", "0")
+        self.send_header("X-RateLimit-Reset", "1797600000")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_rate_limit_is_named_with_its_reset_time(tmp_path, monkeypatch, capsys):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimited)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("TEAMLEDGER_GITHUB_API", f"http://127.0.0.1:{server.server_address[1]}")
+        monkeypatch.delenv("TEAMLEDGER_GITHUB_TOKEN", raising=False)
+        assert main(["--db", str(tmp_path / "r.db"), "poll", "--repo", REPO]) == 1
+        err = capsys.readouterr().err
+        assert "rate limit is used up until" in err and "TEAMLEDGER_GITHUB_TOKEN" in err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("hours", ["0", "-1", "1e9", "nan"])
+def test_poll_refuses_a_silly_window(tmp_path, hours):
+    with pytest.raises(SystemExit):
+        main(["--db", str(tmp_path / "r.db"), "poll", "--repo", REPO, "--hours", hours])

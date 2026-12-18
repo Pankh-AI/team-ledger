@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Protocol
 
 from . import github
@@ -39,6 +40,10 @@ API = "https://api.github.com"
 # the window opens. A deploy that finishes later than that is not found.
 DEPLOY_SLACK = timedelta(days=1)
 _NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+
+class RateLimited(OSError):
+    """GitHub refused because the hourly request allowance is used up."""
 
 
 class Source(Protocol):
@@ -66,9 +71,18 @@ class GitHubAPI:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            data = json.loads(response.read())
-            match = _NEXT.search(response.headers.get("Link", ""))
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read())
+                match = _NEXT.search(response.headers.get("Link", ""))
+        except urllib.error.HTTPError as error:
+            if error.code in (403, 429) and error.headers.get("X-RateLimit-Remaining") == "0":
+                reset = error.headers.get("X-RateLimit-Reset", "")
+                when = (datetime.fromtimestamp(int(reset), timezone.utc).strftime("%H:%M UTC")
+                        if reset.isdigit() else "later")
+                hint = "" if self.token else "; set TEAMLEDGER_GITHUB_TOKEN for a higher limit"
+                raise RateLimited(f"GitHub's rate limit is used up until {when}{hint}") from error
+            raise
         return data, match.group(1) if match else ""
 
     def get(self, path: str) -> Any:
@@ -91,8 +105,7 @@ def _who_did(api: Source, repo: str, number: int, event: str) -> str:
     return actor
 
 
-def _commits(api: Source, repo: str, since: str) -> Iterator[NewEntry]:
-    default = api.get(f"/repos/{repo}").get("default_branch", "")
+def _commits(api: Source, repo: str, since: str, default: str) -> Iterator[NewEntry]:
     branches = [branch["name"] for branch in api.pages(f"/repos/{repo}/branches")]
     branches.sort(key=lambda name: name != default)  # the default branch first
     seen: set[str] = set()
@@ -175,10 +188,23 @@ def _deployments(api: Source, repo: str, since: str) -> Iterator[NewEntry]:
                     yield entry
 
 
-def entries_since(api: Source, repo: str, since: datetime | str) -> list[NewEntry]:
-    """Every event in ``repo`` from ``since`` on that the webhook would have recorded."""
+def entries_since(api: Source, repo: str, since: datetime | str) -> Iterator[NewEntry]:
+    """Every event in ``repo`` from ``since`` on that the webhook would have recorded.
+
+    Entries come out as they are found, so a caller that writes each one
+    keeps what was read before an error.
+
+    The repository's own ``full_name`` is used in every key, as the webhook
+    does, so ``Acme/API`` or a repository's old name finds the same events
+    without recording them twice.
+    """
     since = utc_iso(since)
-    entries: list[NewEntry] = []
-    for read in (_commits, _pull_requests, _issues, _deployments):
-        entries.extend(read(api, repo, since))
-    return entries
+    about = api.get(f"/repos/{repo}")
+    name = about["full_name"]
+    try:
+        yield from _commits(api, name, since, about.get("default_branch", ""))
+    except urllib.error.HTTPError as error:
+        if error.code != 409:  # 409: an empty repository has no commits to list
+            raise
+    for read in (_pull_requests, _issues, _deployments):
+        yield from read(api, name, since)

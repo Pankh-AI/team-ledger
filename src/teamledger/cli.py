@@ -170,6 +170,13 @@ def _token_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _hours(text: str) -> float:
+    hours = float(text)
+    if not 0 < hours <= 2160:
+        raise argparse.ArgumentTypeError("give a number of hours from 0 to 2160 (90 days)")
+    return hours
+
+
 def _poll(args: argparse.Namespace) -> int:
     api = poll.GitHubAPI(os.environ.get("TEAMLEDGER_GITHUB_TOKEN", ""),
                          base=os.environ.get("TEAMLEDGER_GITHUB_API", poll.API))
@@ -177,16 +184,22 @@ def _poll(args: argparse.Namespace) -> int:
     ledger = Ledger(args.db)
     status = 0
     for repo in args.repo:
+        added = known = 0
+        problem = ""
         try:
-            found = poll.entries_since(api, repo, since)
+            for new in poll.entries_since(api, repo, since):
+                if ledger.append(new) is None:
+                    known += 1
+                else:
+                    added += 1
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"{repo}: could not read it from GitHub: {error}", file=sys.stderr)
+            problem = str(error) or type(error).__name__
             status = 1
-            continue
-        added = ledger.append_all(found)
-        known = len(found) - added
         print(f"{repo}: recorded {added} missed {'event' if added == 1 else 'events'}; "
               f"{known} {'was' if known == 1 else 'were'} already in the record.")
+        if problem:
+            print(f"{repo}: stopped early, could not read it all from GitHub: {problem}. "
+                  "What was found before that is kept; run it again later.", file=sys.stderr)
     return status
 
 
@@ -272,8 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         "poll", help="read recent GitHub work from the API, to fill missed webhooks")
     catch_up.add_argument("--repo", action="append", required=True,
                           help="owner/name; give it once per repository")
-    catch_up.add_argument("--hours", type=float, default=48,
-                          help="how far back to look (default: 48)")
+    catch_up.add_argument("--hours", type=_hours, default=48,
+                          help="how far back to look, up to 2160 (90 days); default 48")
     catch_up.set_defaults(run=_poll)
 
     hook = commands.add_parser("hook", help="record one agent hook event from standard input")
