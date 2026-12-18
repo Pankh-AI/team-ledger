@@ -3,6 +3,7 @@
 ``POST /webhooks/github``  signed by GitHub with the webhook secret.
 ``POST /entries``          one entry as JSON, with ``Authorization: Bearer <token>``,
                            where the token is the sender's own (see ``tokens.py``).
+``GET  /checkpoint``       the chain head now, for a token holder to keep elsewhere.
 ``GET  /healthz``          liveness.
 
 An entry sent to ``/entries`` is written under the token's person. The body
@@ -25,7 +26,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import github
+from . import checkpoint, github
 from .record import Ledger, NewEntry, utc_iso
 from .tokens import Tokens
 
@@ -83,8 +84,30 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/healthz":
             self._reply(200, {"ok": True})
+        elif self.path == "/checkpoint" and self.server.tokens is not None:
+            self._checkpoint()
         else:
             self._reply(404, {"error": "not found"})
+
+    def _token(self):
+        """The active token this request carries, or ``None`` after answering 401."""
+        scheme, _, presented = self.headers.get("Authorization", "").partition(" ")
+        token = self.server.tokens.check(presented) if scheme == "Bearer" else None
+        if token is None:
+            self._reply(401, {"error": "unknown or revoked token"})
+        return token
+
+    def _checkpoint(self) -> None:
+        # Any person's token will do: a checkpoint is only a count and a hash,
+        # and it is most useful in the hands of someone who is not the keeper.
+        if self._token() is None:
+            return
+        try:
+            made = checkpoint.make(self.server.ledger)
+        except ValueError as error:
+            self._reply(409, {"error": str(error)})
+            return
+        self._reply(200, {"checkpoint": made.line()})
 
     def do_POST(self) -> None:
         if self.path == "/webhooks/github" and self.server.github_secret:
@@ -132,10 +155,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._body(MAX_ENTRY_BODY)
         if body is None:
             return
-        scheme, _, presented = self.headers.get("Authorization", "").partition(" ")
-        token = self.server.tokens.check(presented) if scheme == "Bearer" else None
+        token = self._token()
         if token is None:
-            self._reply(401, {"error": "unknown or revoked token"})
             return
         try:
             data = json.loads(body)

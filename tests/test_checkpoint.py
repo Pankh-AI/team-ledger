@@ -114,3 +114,71 @@ def test_verify_says_so_when_the_checkpoints_cannot_be_read(tmp_path, capsys):
     db = str(tmp_path / "record.db")
     assert main(["--db", db, "verify", "--checkpoint", "nonsense"]) == 2
     assert main(["--db", db, "verify", "--checkpoints", str(tmp_path / "missing")]) == 2
+
+
+def test_a_windows_file_with_a_bom_and_a_bad_line_still_checks_the_rest(tmp_path, make, capsys):
+    db = str(tmp_path / "record.db")
+    _fill(Ledger(db), make, 2)
+    good = make_checkpoint(Ledger(db)).line()
+    kept = tmp_path / "checkpoints.txt"
+    kept.write_text(good + "\nnot a checkpoint\n", encoding="utf-8-sig")
+    assert main(["--db", db, "verify", "--checkpoints", str(kept)]) == 2
+    out = capsys.readouterr().out
+    assert "Matches all 1 checkpoints read" in out and "NOT CHECKED" in out and "line 2" in out
+
+    _rewrite_everything(db, "something else")
+    assert main(["--db", db, "verify", "--checkpoints", str(kept)]) == 1  # rewrite wins
+    assert "REWRITTEN" in capsys.readouterr().out
+
+
+def test_a_broken_chain_does_not_claim_its_checkpoints_match(tmp_path, make, capsys):
+    db = str(tmp_path / "record.db")
+    _fill(Ledger(db), make, 2)
+    point = make_checkpoint(Ledger(db))
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TRIGGER entries_no_update")
+        conn.execute("UPDATE entries SET summary = 'x' WHERE seq = 2")
+    assert main(["--db", db, "verify", "--checkpoint", point.short()]) == 1
+    out = capsys.readouterr().out
+    assert "BROKEN" in out and "Matches" not in out
+
+
+def test_append_to_a_missing_folder_says_so(tmp_path, make, capsys):
+    db = str(tmp_path / "record.db")
+    _fill(Ledger(db), make, 1)
+    assert main(["--db", db, "checkpoint", "--append-to", str(tmp_path / "no" / "f.txt")]) == 1
+    assert "No checkpoint" in capsys.readouterr().err
+
+
+def test_someone_else_fetches_checkpoints_from_the_receiver(tmp_path, make, monkeypatch, capsys):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from teamledger.server import make_server
+    from teamledger.tokens import Tokens
+
+    db = str(tmp_path / "record.db")
+    _fill(Ledger(db), make, 3)
+    _, meera = Tokens(db).create("meera")
+    server = make_server(Ledger(db), tokens=Tokens(db), port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(url + "/checkpoint", timeout=5)
+        assert refused.value.code == 401
+
+        monkeypatch.setenv("TEAMLEDGER_URL", url)
+        monkeypatch.setenv("TEAMLEDGER_TOKEN", meera)
+        kept = tmp_path / "meeras-checkpoints.txt"
+        elsewhere = str(tmp_path / "not-the-record.db")  # Meera has no copy of the record
+        assert main(["--db", elsewhere, "checkpoint", "--append-to", str(kept)]) == 0
+        line = kept.read_text(encoding="utf-8").strip()
+        assert parse(line).seq == 3 and parse(line).head == Ledger(db).hash_at(3)
+    finally:
+        server.shutdown()
+        server.server_close()
+    capsys.readouterr()
+    _rewrite_everything(db, "something else")
+    assert main(["--db", db, "verify", "--checkpoints", str(kept)]) == 1

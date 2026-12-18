@@ -13,7 +13,7 @@ teamledger writes all of it into one append-only record, under the name of the p
 ## What it does today
 
 - **Records GitHub work**: commits, pull requests, reviews, issues and deploy outcomes, from a signed webhook, with a catch-up poll of the GitHub API for deliveries that were missed.
-- **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today). Each person sends with their own token, so nobody can add work under someone else's name.
+- **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today). Each person sends with their own token, so one person cannot send agent work or notes under another's name.
 - **Records anything else** as a one-line note, for work that happens in a cloud console or a meeting.
 - **Keeps the record tamper-evident**: every entry carries a hash of the entry before it, so a changed, removed or reordered entry is found by `teamledger verify`. Checkpoints of the chain, kept by people who cannot write to the record, catch even a rewrite of the whole chain.
 - **Writes a daily report** per person, in words, with no scores and no ranking. Each person can print their own section, which is the same text their manager reads.
@@ -66,7 +66,7 @@ export TEAMLEDGER_GITHUB_TOKEN=<a read-only token: contents, pull requests, issu
 teamledger poll --repo acme/api --repo acme/web     # looks back 48 hours by default
 ```
 
-It writes only what the record does not already have, so running it often is safe.
+It writes only what the record does not already have, so running it often is safe. Use a token even for public repositories: without one GitHub allows 60 requests an hour, which a repository with many branches or pull requests uses up in one run.
 
 **3. Say who is who** in a `people.toml` beside the record:
 
@@ -92,7 +92,7 @@ teamledger token list            # ids, owners and dates, never the tokens
 teamledger token revoke <id>     # a lost laptop, someone leaving
 ```
 
-Everything sent with Asha's token is written as Asha (`person:asha`), whatever the entry says. Only a hash of each token is kept. Revoking a token stops it at once and leaves the entries already sent with it as they are. The receiver picks up new and revoked tokens without a restart.
+Everything sent with Asha's token is written as Asha (`person:asha`), whatever the entry says. A token can send only what a person reports about themselves: prompts, files their agent changed, commands and tools their agent ran, and notes. Commits, pull requests, reviews, issues and deploys come only from GitHub. An entry's time must be within the last hour, so a day's report cannot change after it was sent. Only a hash of each token is kept. Revoking a token stops it at once and leaves the entries already sent with it as they are. The receiver picks up new and revoked tokens without a restart.
 
 **5. Connect each developer's agent.** On their machine:
 
@@ -119,7 +119,7 @@ and in Claude Code's `settings.json`:
 }
 ```
 
-The hook never blocks the agent: if the receiver is down, the event is skipped and the developer carries on.
+The hook never blocks the agent: if the receiver is down, the event is skipped after at most two seconds and the developer carries on.
 
 **6. Read the day:**
 
@@ -132,13 +132,19 @@ teamledger verify                                                  # has the rec
 
 **7. Keep checkpoints where the record's keeper cannot reach them.** Whoever can write to the record file could rewrite the whole chain, and the chain alone would look intact. A checkpoint (the number of entries and the hash of the last one) held by someone else catches that.
 
-Every report ends with one, such as `10:3f2a9c0d81be4a7c`, so a report sent to managers by email or chat is already a checkpoint they hold. For a steadier trail, append one on a schedule to a file in a separate git repository that the record's keeper cannot push to:
+Every report ends with one, such as `10:3f2a9c0d81be4a7c`, so a report sent to managers by email or chat is already a checkpoint they hold.
+
+For a steadier trail, someone other than the keeper fetches checkpoints from the receiver, on their own machine and schedule, using their own token. A manager is a good choice:
 
 ```sh
-teamledger checkpoint --append-to ../ledger-checkpoints/checkpoints.txt
+export TEAMLEDGER_URL=https://<your-host>
+export TEAMLEDGER_TOKEN=<the manager's own token>
+teamledger checkpoint --append-to ~/ledger-checkpoints/checkpoints.txt
 ```
 
-Then anyone can hold the record to them:
+If that file lives in a git repository, protect its branch against force-pushes, so old lines cannot be quietly removed. The keeper must not be able to write to it.
+
+Then whoever holds the record can be held to them:
 
 ```sh
 teamledger verify --checkpoint 10:3f2a9c0d81be4a7c                 # one, from a report
@@ -167,10 +173,12 @@ If you run this on a team, tell the team first: what is recorded, who reads the 
 
 ## Limits you should know about
 
-- **Agent entries and notes are self-reported.** A person's token proves who sent an entry, not that the work in it happened. GitHub entries are the checked ones: they come only from the signed webhook, and the receiver refuses entries that claim to be from GitHub.
+- **Agent entries and notes are self-reported.** A person's token proves who sent an entry, not that the work in it happened. GitHub entries come only from the signed webhook or the poll.
+- **A commit's author is whoever the commit names.** Git lets anyone write a commit under another person's name and email, and GitHub credits it to that person's account. The record does the same, as GitHub does. Who pushed it is not recorded yet.
+- **The receiver's keeper can make a token for anyone.** Whoever runs `teamledger token create` can send entries as any person in the people file. Token creation and revocation are not in the hash chain yet.
 - **A token is as safe as the laptop it is on.** Someone who copies Asha's token can send entries as Asha until it is revoked. Each entry sent to the receiver keeps the id of the token that sent it (in its `detail`), so what came in with a revoked token can be found. There is no command for that search yet.
-- **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. A checkpoint shows that it happened, not what was there before, and only for entries up to the newest checkpoint held elsewhere. teamledger prints checkpoints; sending them somewhere on its own is not built yet, so where they are kept is up to you.
-- **The catch-up poll sees less than the webhook.** It finds commits by their date, so a commit made long ago and pushed today is missed; it credits a commit to the first branch it finds it on; it does not see a pull request being reopened; and it finds a deploy's outcome only if the deploy started at most a day before the window. Run it often enough that its window covers any receiver outage.
+- **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. A checkpoint shows that it happened, not what was there before, and only for entries up to the newest checkpoint held elsewhere. teamledger prints and serves checkpoints; where they are kept, and by whom, is up to you (see step 7).
+- **The catch-up poll sees less than the webhook.** It finds commits by their date, so a commit made long ago and pushed today is missed; it credits a commit to the first branch it finds it on; it does not see a pull request being reopened; it misses commits on branches deleted before it runs (common after a squash merge); it misses a close if the pull request or issue was reopened since; and it finds a deploy's outcome only if the deploy started at most a day before the window. Run it often enough that its window covers any receiver outage.
 - **SQLite, one machine.** Fine for a trial team. A Postgres backend is planned.
 - **Activity is not value.** The report says what was done, not how good or how hard it was. It should not be used to rank people.
 

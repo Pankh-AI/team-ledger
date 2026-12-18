@@ -34,6 +34,10 @@ from .tokens import Tokens
 # writes the entry under the person whose token sent it.
 _BY_TOKEN = "(the token's person)"
 
+# How long sending one entry may take. The hook runs on every agent action,
+# so a receiver that is down must not slow the developer for long.
+HOOK_TIMEOUT = 2
+
 
 def _remote() -> str:
     return os.environ.get("TEAMLEDGER_URL", "").rstrip("/")
@@ -63,7 +67,7 @@ def _deliver(new: NewEntry, db: str) -> None:
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=5):
+    with urllib.request.urlopen(request, timeout=HOOK_TIMEOUT):
         pass
 
 
@@ -216,16 +220,34 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_checkpoints(args: argparse.Namespace) -> tuple[list[checkpoint.Checkpoint], list[str]]:
+    """The checkpoints given, and a note for each one that could not be read.
+
+    A bad line is reported and skipped, so one typo does not hide the rest.
+    Files may start with a byte-order mark, as Windows editors write them.
+    """
+    held, unreadable = [], []
+    sources = [("--checkpoint", text) for text in args.checkpoint]
+    for path in args.checkpoints:
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                sources += [(f"{path} line {n}", line) for n, line in enumerate(handle, 1)]
+        except (OSError, UnicodeDecodeError) as error:
+            unreadable.append(f"{path}: {error}")
+    for where, text in sources:
+        text = text.strip()
+        if not text or text.startswith("#"):
+            continue
+        try:
+            held.append(checkpoint.parse(text))
+        except ValueError as error:
+            unreadable.append(f"{where}: {error}")
+    return held, unreadable
+
+
 def _verify(args: argparse.Namespace) -> int:
     ledger = Ledger(args.db)
-    try:
-        held = [checkpoint.parse(text) for text in args.checkpoint]
-        for path in args.checkpoints:
-            with open(path, encoding="utf-8") as handle:
-                held += checkpoint.parse_lines(handle)
-    except (OSError, ValueError) as error:
-        print(f"Could not read the checkpoints: {error}", file=sys.stderr)
-        return 2
+    held, unreadable = _read_checkpoints(args)
     check = ledger.verify()
     if check.ok:
         print(f"Intact: {check.count} entries, head {check.head}")
@@ -234,20 +256,32 @@ def _verify(args: argparse.Namespace) -> int:
     problems = [p for p in (checkpoint.mismatch(ledger, c) for c in held) if p]
     for problem in problems:
         print(f"REWRITTEN: {problem}.")
-    if held and not problems:
-        print(f"Matches all {len(held)} checkpoints.")
-    return 0 if check.ok and not problems else 1
+    for note in unreadable:
+        print(f"NOT CHECKED: {note}")
+    if held and not problems and check.ok:
+        print(f"Matches all {len(held)} checkpoints read.")
+    if not check.ok or problems:
+        return 1
+    return 2 if unreadable else 0
 
 
 def _checkpoint(args: argparse.Namespace) -> int:
+    url = _remote()
     try:
-        made = checkpoint.make(Ledger(args.db))
-    except ValueError as error:
-        print(error, file=sys.stderr)
+        if url:
+            request = urllib.request.Request(
+                url + "/checkpoint",
+                headers={"Authorization": "Bearer " + os.environ.get("TEAMLEDGER_TOKEN", "")})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                made = checkpoint.parse(json.loads(response.read())["checkpoint"])
+        else:
+            made = checkpoint.make(Ledger(args.db))
+        if args.append_to:
+            with open(args.append_to, "a", encoding="utf-8") as handle:
+                handle.write(made.line() + "\n")
+    except (OSError, ValueError, KeyError) as error:
+        print(f"No checkpoint: {error}", file=sys.stderr)
         return 1
-    if args.append_to:
-        with open(args.append_to, "a", encoding="utf-8") as handle:
-            handle.write(made.line() + "\n")
     print(made.line())
     return 0
 
@@ -312,7 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     verify.set_defaults(run=_verify)
 
     mark = commands.add_parser(
-        "checkpoint", help="print the chain head, to keep where the record's keeper cannot edit it")
+        "checkpoint", help="print the chain head, to keep where the record's keeper cannot edit it;"
+                           " from the receiver at TEAMLEDGER_URL if it is set")
     mark.add_argument("--append-to", metavar="FILE", help="also add it to the end of this file")
     mark.set_defaults(run=_checkpoint)
 
