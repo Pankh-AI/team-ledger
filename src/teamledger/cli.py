@@ -1,4 +1,4 @@
-"""Command line: ``teamledger serve | token | poll | hook | note | report | verify``.
+"""Command line: ``teamledger serve | token | poll | hook | note | report | verify | checkpoint``.
 
 Secrets are read from the environment, never from arguments:
 
@@ -23,7 +23,7 @@ import sys
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
-from . import __version__, agent_hook, poll
+from . import __version__, agent_hook, checkpoint, poll
 from .people import People
 from .record import MANUAL, Ledger, NewEntry
 from .report import daily_report, parse_tz
@@ -204,12 +204,39 @@ def _report(args: argparse.Namespace) -> int:
 
 
 def _verify(args: argparse.Namespace) -> int:
-    check = Ledger(args.db).verify()
+    ledger = Ledger(args.db)
+    try:
+        held = [checkpoint.parse(text) for text in args.checkpoint]
+        for path in args.checkpoints:
+            with open(path, encoding="utf-8") as handle:
+                held += checkpoint.parse_lines(handle)
+    except (OSError, ValueError) as error:
+        print(f"Could not read the checkpoints: {error}", file=sys.stderr)
+        return 2
+    check = ledger.verify()
     if check.ok:
         print(f"Intact: {check.count} entries, head {check.head}")
-        return 0
-    print(f"BROKEN: {check.problem}. The first {check.count} entries are intact.")
-    return 1
+    else:
+        print(f"BROKEN: {check.problem}. The first {check.count} entries are intact.")
+    problems = [p for p in (checkpoint.mismatch(ledger, c) for c in held) if p]
+    for problem in problems:
+        print(f"REWRITTEN: {problem}.")
+    if held and not problems:
+        print(f"Matches all {len(held)} checkpoints.")
+    return 0 if check.ok and not problems else 1
+
+
+def _checkpoint(args: argparse.Namespace) -> int:
+    try:
+        made = checkpoint.make(Ledger(args.db))
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
+    if args.append_to:
+        with open(args.append_to, "a", encoding="utf-8") as handle:
+            handle.write(made.line() + "\n")
+    print(made.line())
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -265,7 +292,16 @@ def main(argv: list[str] | None = None) -> int:
     report.set_defaults(run=_report)
 
     verify = commands.add_parser("verify", help="check that the record has not been altered")
+    verify.add_argument("--checkpoint", action="append", default=[], metavar="SEQ:HEAD",
+                        help="a checkpoint to hold the record to, such as one from a report")
+    verify.add_argument("--checkpoints", action="append", default=[], metavar="FILE",
+                        help="a file of checkpoints, one per line")
     verify.set_defaults(run=_verify)
+
+    mark = commands.add_parser(
+        "checkpoint", help="print the chain head, to keep where the record's keeper cannot edit it")
+    mark.add_argument("--append-to", metavar="FILE", help="also add it to the end of this file")
+    mark.set_defaults(run=_checkpoint)
 
     args = parser.parse_args(argv)
     return args.run(args)

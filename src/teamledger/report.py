@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
+from .checkpoint import MIN_HEX
 from .people import People
 from .record import AGENT, Entry, Ledger
 
@@ -172,7 +173,8 @@ def daily_report(
     out.append("---")
     if check.ok:
         entries = "1 entry" if check.count == 1 else f"{check.count} entries"
-        out.append(f"Record: {entries} in total, chain intact, head `{check.head[:12]}`.")
+        out.append(f"Record: {entries} in total, chain intact, "
+                   f"checkpoint `{check.count}:{check.head[:MIN_HEX]}`.")
     else:
         out.append(f"**Record check failed: {check.problem}.** "
                    f"Entries after number {check.count} cannot be trusted.")

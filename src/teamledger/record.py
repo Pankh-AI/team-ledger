@@ -259,6 +259,12 @@ class Ledger:
         for row in rows:
             yield _row_to_entry(row)
 
+    def hash_at(self, seq: int) -> str | None:
+        """The stored hash of entry ``seq``, or ``None`` if there is no such entry."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT hash FROM entries WHERE seq = ?", (seq,)).fetchone()
+        return row[0] if row else None
+
     def verify(self) -> Check:
         """Walk the whole chain and say whether it is intact."""
         prev_hash = GENESIS

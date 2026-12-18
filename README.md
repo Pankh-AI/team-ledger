@@ -15,7 +15,7 @@ teamledger writes all of it into one append-only record, under the name of the p
 - **Records GitHub work**: commits, pull requests, reviews, issues and deploy outcomes, from a signed webhook, with a catch-up poll of the GitHub API for deliveries that were missed.
 - **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today). Each person sends with their own token, so nobody can add work under someone else's name.
 - **Records anything else** as a one-line note, for work that happens in a cloud console or a meeting.
-- **Keeps the record tamper-evident**: every entry carries a hash of the entry before it, so a changed, removed or reordered entry is found by `teamledger verify`.
+- **Keeps the record tamper-evident**: every entry carries a hash of the entry before it, so a changed, removed or reordered entry is found by `teamledger verify`. Checkpoints of the chain, kept by people who cannot write to the record, catch even a rewrite of the whole chain.
 - **Writes a daily report** per person, in words, with no scores and no ranking. Each person can print their own section, which is the same text their manager reads.
 
 A report looks like this:
@@ -36,7 +36,7 @@ A report looks like this:
 - Opened issue #5 "Login with phone number"
 
 ---
-Record: 10 entries in total, chain intact, head `3f2a9c0d81be`.
+Record: 10 entries in total, chain intact, checkpoint `10:3f2a9c0d81be4a7c`.
 This record holds GitHub activity, agent sessions and notes people add. Meetings, design, support and other work are in it only if someone noted them.
 ```
 
@@ -130,6 +130,21 @@ teamledger note "Rotated the production database password"         # work outsid
 teamledger verify                                                  # has the record been altered?
 ```
 
+**7. Keep checkpoints where the record's keeper cannot reach them.** Whoever can write to the record file could rewrite the whole chain, and the chain alone would look intact. A checkpoint (the number of entries and the hash of the last one) held by someone else catches that.
+
+Every report ends with one, such as `10:3f2a9c0d81be4a7c`, so a report sent to managers by email or chat is already a checkpoint they hold. For a steadier trail, append one on a schedule to a file in a separate git repository that the record's keeper cannot push to:
+
+```sh
+teamledger checkpoint --append-to ../ledger-checkpoints/checkpoints.txt
+```
+
+Then anyone can hold the record to them:
+
+```sh
+teamledger verify --checkpoint 10:3f2a9c0d81be4a7c                 # one, from a report
+teamledger verify --checkpoints ../ledger-checkpoints/checkpoints.txt
+```
+
 To try it alone on one laptop, skip the receiver, the webhook and the tokens: leave `TEAMLEDGER_URL` unset, add the hook settings from step 5, and `hook` and `note` write straight to `teamledger.db` in the current folder, under `TEAMLEDGER_ACTOR` or your git email.
 
 ## What is stored, and what is not
@@ -154,17 +169,16 @@ If you run this on a team, tell the team first: what is recorded, who reads the 
 
 - **Agent entries and notes are self-reported.** A person's token proves who sent an entry, not that the work in it happened. GitHub entries are the checked ones: they come only from the signed webhook, and the receiver refuses entries that claim to be from GitHub.
 - **A token is as safe as the laptop it is on.** Someone who copies Asha's token can send entries as Asha until it is revoked. Each entry sent to the receiver keeps the id of the token that sent it (in its `detail`), so what came in with a revoked token can be found. There is no command for that search yet.
-- **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. Detecting that needs the head hash to be kept somewhere they cannot reach; publishing the head is not built yet.
+- **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. A checkpoint shows that it happened, not what was there before, and only for entries up to the newest checkpoint held elsewhere. teamledger prints checkpoints; sending them somewhere on its own is not built yet, so where they are kept is up to you.
 - **The catch-up poll sees less than the webhook.** It finds commits by their date, so a commit made long ago and pushed today is missed; it credits a commit to the first branch it finds it on; it does not see a pull request being reopened; and it finds a deploy's outcome only if the deploy started at most a day before the window. Run it often enough that its window covers any receiver outage.
 - **SQLite, one machine.** Fine for a trial team. A Postgres backend is planned.
 - **Activity is not value.** The report says what was done, not how good or how hard it was. It should not be used to rank people.
 
 ## Where this is going
 
-1. A published chain head. (Per-person tokens and the GitHub catch-up poll are done.)
-2. The handoff in one place: a requirement, the code for it and its deploy tied together, across business analyst, developer and DevOps.
-3. Reports that roll up a reporting line.
-4. A chat surface, so the thread where a team already talks is also where its agents are directed and its approvals are given. It will integrate with Slack first.
+1. The handoff in one place: a requirement, the code for it and its deploy tied together, across business analyst, developer and DevOps.
+2. Reports that roll up a reporting line.
+3. A chat surface, so the thread where a team already talks is also where its agents are directed and its approvals are given. It will integrate with Slack first.
 
 ## Development
 
