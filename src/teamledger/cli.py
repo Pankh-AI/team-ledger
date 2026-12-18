@@ -1,8 +1,10 @@
-"""Command line: ``teamledger serve | token | hook | note | report | verify``.
+"""Command line: ``teamledger serve | token | poll | hook | note | report | verify``.
 
 Secrets are read from the environment, never from arguments:
 
 ``TEAMLEDGER_GITHUB_SECRET``  the GitHub webhook secret (``serve``).
+``TEAMLEDGER_GITHUB_TOKEN``   a read-only GitHub token (``poll``); public repositories work without.
+``TEAMLEDGER_GITHUB_API``     the API address for GitHub Enterprise Server (``poll``).
 ``TEAMLEDGER_TOKEN``          the person's own token, made by ``token create`` (``hook``, ``note``).
 ``TEAMLEDGER_URL``            where ``hook`` and ``note`` send entries; unset writes to ``--db``.
 ``TEAMLEDGER_ACTOR``          whose work it is when writing to ``--db``; default is the git email.
@@ -19,9 +21,9 @@ import logging
 import os
 import sys
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from . import __version__, agent_hook
+from . import __version__, agent_hook, poll
 from .people import People
 from .record import MANUAL, Ledger, NewEntry
 from .report import daily_report, parse_tz
@@ -168,6 +170,26 @@ def _token_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _poll(args: argparse.Namespace) -> int:
+    api = poll.GitHubAPI(os.environ.get("TEAMLEDGER_GITHUB_TOKEN", ""),
+                         base=os.environ.get("TEAMLEDGER_GITHUB_API", poll.API))
+    since = datetime.now(timezone.utc) - timedelta(hours=args.hours)
+    ledger = Ledger(args.db)
+    status = 0
+    for repo in args.repo:
+        try:
+            found = poll.entries_since(api, repo, since)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"{repo}: could not read it from GitHub: {error}", file=sys.stderr)
+            status = 1
+            continue
+        added = ledger.append_all(found)
+        known = len(found) - added
+        print(f"{repo}: recorded {added} missed {'event' if added == 1 else 'events'}; "
+              f"{known} {'was' if known == 1 else 'were'} already in the record.")
+    return status
+
+
 def _report(args: argparse.Namespace) -> int:
     tz = parse_tz(args.tz)
     day = date.fromisoformat(args.date) if args.date else datetime.now(tz).date()
@@ -218,6 +240,14 @@ def main(argv: list[str] | None = None) -> int:
     revoke = token_commands.add_parser("revoke", help="stop a token from working")
     revoke.add_argument("id", help="the token's id, as shown by `token list`")
     revoke.set_defaults(run=_token_revoke)
+
+    catch_up = commands.add_parser(
+        "poll", help="read recent GitHub work from the API, to fill missed webhooks")
+    catch_up.add_argument("--repo", action="append", required=True,
+                          help="owner/name; give it once per repository")
+    catch_up.add_argument("--hours", type=float, default=48,
+                          help="how far back to look (default: 48)")
+    catch_up.set_defaults(run=_poll)
 
     hook = commands.add_parser("hook", help="record one agent hook event from standard input")
     hook.set_defaults(run=_hook)

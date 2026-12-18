@@ -12,7 +12,7 @@ teamledger writes all of it into one append-only record, under the name of the p
 
 ## What it does today
 
-- **Records GitHub work**: commits, pull requests, reviews, issues and deploy outcomes, from a signed webhook.
+- **Records GitHub work**: commits, pull requests, reviews, issues and deploy outcomes, from a signed webhook, with a catch-up poll of the GitHub API for deliveries that were missed.
 - **Records agent work**: prompts given, files changed, commands run and outside tools used, from the hooks of the coding agent each developer already uses (Claude Code today). Each person sends with their own token, so nobody can add work under someone else's name.
 - **Records anything else** as a one-line note, for work that happens in a cloud console or a meeting.
 - **Keeps the record tamper-evident**: every entry carries a hash of the entry before it, so a changed, removed or reordered entry is found by `teamledger verify`.
@@ -58,6 +58,15 @@ teamledger serve --host 0.0.0.0 --port 8787
 Put it behind HTTPS (a reverse proxy or a tunnel) before pointing GitHub at it.
 
 **2. Add a GitHub webhook** on the repository or organisation: payload URL `https://<your-host>/webhooks/github`, content type `application/json`, the same secret, and these events: pushes, pull requests, pull request reviews, issues, deployment statuses.
+
+GitHub does not retry a delivery that fails, so also run the catch-up poll every hour or so (from cron or a scheduled task) on the receiver's machine:
+
+```sh
+export TEAMLEDGER_GITHUB_TOKEN=<a read-only token: contents, pull requests, issues, deployments>
+teamledger poll --repo acme/api --repo acme/web     # looks back 48 hours by default
+```
+
+It writes only what the record does not already have, so running it often is safe.
 
 **3. Say who is who** in a `people.toml` beside the record:
 
@@ -146,13 +155,13 @@ If you run this on a team, tell the team first: what is recorded, who reads the 
 - **Agent entries and notes are self-reported.** A person's token proves who sent an entry, not that the work in it happened. GitHub entries are the checked ones: they come only from the signed webhook, and the receiver refuses entries that claim to be from GitHub.
 - **A token is as safe as the laptop it is on.** Someone who copies Asha's token can send entries as Asha until it is revoked. Each entry sent to the receiver keeps the id of the token that sent it (in its `detail`), so what came in with a revoked token can be found. There is no command for that search yet.
 - **Tamper-evident, not tamper-proof.** Someone with write access to the record file can rewrite the whole chain. Detecting that needs the head hash to be kept somewhere they cannot reach; publishing the head is not built yet.
-- **Missed webhooks stay missed.** GitHub does not retry a failed delivery, and the catch-up poll is not built yet.
+- **The catch-up poll sees less than the webhook.** It finds commits by their date, so a commit made long ago and pushed today is missed; it credits a commit to the first branch it finds it on; it does not see a pull request being reopened; and it finds a deploy's outcome only if the deploy started at most a day before the window. Run it often enough that its window covers any receiver outage.
 - **SQLite, one machine.** Fine for a trial team. A Postgres backend is planned.
 - **Activity is not value.** The report says what was done, not how good or how hard it was. It should not be used to rank people.
 
 ## Where this is going
 
-1. A catch-up poll for GitHub, and a published chain head. (Per-person tokens are done.)
+1. A published chain head. (Per-person tokens and the GitHub catch-up poll are done.)
 2. The handoff in one place: a requirement, the code for it and its deploy tied together, across business analyst, developer and DevOps.
 3. Reports that roll up a reporting line.
 4. A chat surface, so the thread where a team already talks is also where its agents are directed and its approvals are given. It will integrate with Slack first.

@@ -10,7 +10,8 @@ One append-only, hash-chained record of what each person on a team did, by hand 
 ## Layout
 
 - `src/teamledger/record.py`: the record (`Ledger`, `NewEntry`, `Entry`), SQLite, hash chain, `verify`.
-- `src/teamledger/github.py`: webhook signature check and event to entry mapping.
+- `src/teamledger/github.py`: webhook signature check, and one entry builder per event kind (shared with the poll, so dedupe keys match).
+- `src/teamledger/poll.py`: catch-up poll of the GitHub REST API for missed webhooks.
 - `src/teamledger/agent_hook.py`: Claude Code hook event to entry, with the `minimal` and `full` detail levels.
 - `src/teamledger/people.py`: `people.toml`, raw identity to person.
 - `src/teamledger/tokens.py`: per-person tokens for `POST /entries`, stored hashed; the token decides the actor.
